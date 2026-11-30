@@ -1,5 +1,3 @@
-# Gateway image: the always-on Pi gateway. It calls ate-api over gRPC with its
-# pod certificate, so it carries no kubectl-ate.
 FROM node:22-bookworm-slim
 
 WORKDIR /app

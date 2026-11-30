@@ -2,8 +2,7 @@
 
 Traps found by running against a live kind cluster. Each one is something the
 code and the docs around it do not show. Architecture is in
-[docs/architecture.md](docs/architecture.md), setup in [README.md](README.md),
-and the reason behind each manifest field sits in a comment next to it.
+[docs/architecture.md](docs/architecture.md), setup in [README.md](README.md).
 
 ## Egress failures
 
@@ -16,9 +15,12 @@ Two other egress mistakes both surface as Pi's bare `Connection error.`:
   only for `https` and `tls_passthrough`, so an `http` rule leaves
   `sniRules: 0` and the handshake fails with `filter_chain_not_found`. This
   fails instantly and never reaches the destination.
-- An untrusted egress CA (see the trust-bundle comment in
-  `deploy/actor-template.yaml`) gets through the handshake. The egress byte
-  counters move, and Pi gives up in well under a second.
+- An untrusted egress CA gets through the handshake. The egress gateway
+  terminates `https` and mints a leaf that chains to the Substrate CA, so the
+  actor must trust the projected `egress-mitm.ate.dev` bundle through
+  `NODE_EXTRA_CA_CERTS` (Substrate resolves only that name and
+  `system-roots.ate.dev`). Without it the egress byte counters move, and Pi
+  gives up in well under a second.
 
 Both are logged under `grep 'egress denied'` in
 `kubectl -n ate-system logs deploy/atenet-egress -c ext-proc`.
@@ -67,7 +69,7 @@ plain Deployment no pod certificate. That reason does not apply here.
 
 - `kubectl ate delete actor` no longer accepts `--any-state`.
 - Running the gateway by hand: `ACTOR_TEMPLATE` defaults to `pi-actor` in
-  `src/gateway/main.ts`, while `deploy/local.sh` creates `pi-local-v1-0-0`.
+  `src/gateway/main.ts`, while `deploy/deploy.sh local` creates `pi-local-v1-0-0`.
 - A stale `ateom-microvm:latest` in the local registry rejects the
   controller's `--pod-ips` flag. On this host the deploy needs
   `WORKER_IMAGE=localhost:5001/ateworker-microvm:v1.0.0`.
