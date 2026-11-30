@@ -1,131 +1,70 @@
-/**
- * HTTP side of the gateway: one turn per request, plus metrics. It
- * deliberately knows nothing about actors or Pi; it turns a JSON body into a
- * gateway call and the settled reply into JSON.
- */
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 
-import type { Reply } from "./turn.js";
 import type { Gateway } from "./gateway.js";
-
-export interface HttpServerOptions {
-  gateway: Gateway;
-  port?: number;
-  /** Listen address; defaults to 0.0.0.0. */
-  host?: string;
-  log?: (message: string) => void;
-}
-
-export interface HttpServer {
-  port: number;
-  close(): Promise<void>;
-}
 
 const MAX_BODY_BYTES = 1024 * 1024;
 
-export async function startHttpServer(options: HttpServerOptions): Promise<HttpServer> {
-  const log = options.log ?? ((message: string) => console.error(`[http] ${message}`));
-  const port = options.port ?? 8788;
-
-  const server: Server = createServer((request, response) => {
-    void route(request, response);
+export async function startHttpServer(options: {
+  gateway: Gateway;
+  port?: number;
+  host?: string;
+  log?: (message: string) => void;
+}): Promise<{ port: number; close(): Promise<void> }> {
+  const server = createServer((request, response) => {
+    const path = new URL(request.url ?? "/", "http://localhost").pathname;
+    if (path === "/metrics") return respond(response, 200, options.gateway.metrics());
+    if (path !== "/messages") return respond(response, 404, { error: "not found" });
+    if (request.method !== "POST")
+      return respond(response, 405, { error: "use POST" }, { allow: "POST" });
+    void message(request, response);
   });
 
-  async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
-    const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
-    if (url.pathname === "/messages") {
-      if (request.method !== "POST") {
-        response.writeHead(405, { "content-type": "application/json", allow: "POST" });
-        response.end(JSON.stringify({ error: "use POST" }));
-        return;
-      }
-      await handleHttpMessage(request, response);
-      return;
-    }
-    if (url.pathname === "/metrics") {
-      response.writeHead(200, { "content-type": "application/json" });
-      response.end(JSON.stringify(options.gateway.metrics(), null, 2));
-      return;
-    }
-    response.writeHead(404, { "content-type": "text/plain" });
-    response.end("not found");
-  }
-
-  /** `POST /messages` -> one turn, with the settled reply in the response. */
-  async function handleHttpMessage(
-    request: IncomingMessage,
-    response: ServerResponse,
-  ): Promise<void> {
-    let body: Record<string, unknown>;
+  async function message(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    let body: { conversation?: unknown; text?: unknown };
     try {
-      body = JSON.parse(await readBody(request)) as Record<string, unknown>;
+      body = JSON.parse(await readBody(request));
     } catch (error) {
-      respond(response, 400, { error: describe(error) });
-      return;
+      return respond(response, 400, { error: describe(error) });
     }
-    const conversationId =
+    const conversation =
       typeof body.conversation === "string" && body.conversation ? body.conversation : "local/chat";
     const text = typeof body.text === "string" ? body.text : "";
-    if (text.trim().length === 0) {
-      respond(response, 400, { error: "text required" });
-      return;
-    }
-
-    // The reply is this request's own turn result, so two callers on one
-    // conversation each get their own answer rather than the last to settle.
-    let reply: Reply;
+    if (!text.trim()) return respond(response, 400, { error: "text required" });
     try {
-      reply = await options.gateway.receive(conversationId, text);
+      const reply = await options.gateway.receive(conversation, text);
+      if (reply.error !== undefined) respond(response, 502, { error: reply.error });
+      else respond(response, 200, { conversation, text: reply.text });
     } catch (error) {
       respond(response, 502, { error: describe(error) });
-      return;
     }
-    if (reply.error !== undefined) {
-      respond(response, 502, { error: reply.error });
-      return;
-    }
-    respond(response, 200, { conversation: conversationId, text: reply.text });
   }
 
-  server.listen(port, options.host ?? "0.0.0.0");
   await new Promise<void>((resolve, reject) => {
-    server.once("listening", () => resolve());
     server.once("error", reject);
+    server.listen(options.port ?? 8788, options.host ?? "0.0.0.0", resolve);
   });
-  const bound = server.address();
-  const actualPort = typeof bound === "object" && bound !== null ? bound.port : port;
-  log(`listening on :${actualPort}`);
-
-  return {
-    port: actualPort,
-    async close() {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    },
-  };
+  const port = (server.address() as { port: number }).port;
+  options.log?.(`listening on :${port}`);
+  return { port, close: () => new Promise((resolve) => server.close(() => resolve())) };
 }
 
-/** Reads a request body with a hard cap, so an oversized request cannot exhaust memory. */
-function readBody(request: IncomingMessage): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    const chunks: Buffer[] = [];
-    request.on("data", (chunk: Buffer) => {
-      size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
-        reject(new Error(`request body exceeds ${MAX_BODY_BYTES} bytes`));
-        request.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    request.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    request.on("error", reject);
-  });
+async function readBody(request: IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of request as AsyncIterable<Buffer>) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) {
+      request.destroy();
+      throw new Error(`request body exceeds ${MAX_BODY_BYTES} bytes`);
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
-function respond(response: ServerResponse, status: number, body: unknown): void {
-  response.writeHead(status, { "content-type": "application/json" });
-  response.end(JSON.stringify(body));
+function respond(response: ServerResponse, status: number, body: unknown, headers = {}): void {
+  response.writeHead(status, { "content-type": "application/json", ...headers });
+  response.end(JSON.stringify(body, null, 2));
 }
 
 function describe(error: unknown): string {

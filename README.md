@@ -2,9 +2,11 @@
 
 **Always-on Pi agents on [Agent Substrate](https://github.com/agent-substrate/substrate).**
 
-A message arrives, an agent wakes up, answers in a stream, and goes back to
-sleep by itself. The chat connection stays up while the thinking happens in a
-sandbox that costs nothing when idle.
+Each conversation gets its own suspendable actor running a pi-durable Harness.
+An always-on gateway answers HTTP, wakes the actor for a turn, and suspends it
+again after an idle window, so the actor keeps its files and session but holds
+no worker between turns. The design is in
+[docs/architecture.md](docs/architecture.md).
 
 ```text
 curl POST /messages
@@ -19,30 +21,11 @@ curl POST /messages
    model provider
 ```
 
-## Why
-
-An agent is idle most of the time. A resident process wastes the machine;
-killing it loses the conversation. Here each conversation maps to its own
-suspendable actor: the gateway stays up to answer HTTP requests, and the
-actor sleeps between turns with its files and Pi session intact. Sending a
-message is the only thing that wakes it.
-
-## What you get
-
-- One HTTP entry point: `POST /messages` with a conversation id and text, and
-  the settled reply in the response.
-- Automatic suspend and resume with the session and `/workspace` intact.
-- One actor per conversation, so failures and context stay isolated.
-- Provider failures surface as errors, not empty replies.
-
 ## Quickstart
 
-### Prerequisites
-
-Node.js 22 or newer, a kind cluster with Agent Substrate v1.0.0 installed,
-a local registry on `localhost:5001`, and `kubectl-ate` v1.0.0 on `PATH`.
-
-Create a kind cluster and install Substrate from its v1.0.0 checkout:
+You need Node.js 22.19 or newer, a kind cluster with Agent Substrate v1.0.0, a
+local registry on `localhost:5001`, and `kubectl-ate` v1.0.0 on `PATH`.
+Install Substrate from its v1.0.0 checkout:
 
 ```sh
 kind create cluster --name pi-v1
@@ -54,34 +37,29 @@ go run ./cmd/ate-setup deploy ate-system \
   --ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/pi-gateway/sa/pi-gateway
 ```
 
-The ID lets the in-cluster gateway reach actors through atenet-router.
-`sandbox.microvm` needs a node that advertises `ate.dev/kvm`. On a host
-without nested virtualization, add `--sandbox-classes=gvisor`.
+The SPIFFE ID lets the in-cluster gateway reach actors through atenet-router.
+`microvm` needs a node that advertises `ate.dev/kvm`; on a host without nested
+virtualization, add `--sandbox-classes=gvisor` and deploy with
+`SANDBOX_CLASS_NAME=gvisor`.
 
-### Run it
+Then deploy:
 
 ```sh
 cp deploy/provider.env.example deploy/provider.env
-$EDITOR deploy/provider.env            # provider, model, endpoint, key
-KUBE_CONTEXT=kind-pi-v1 ./deploy/local.sh                       # real model
-KUBE_CONTEXT=kind-pi-v1 ./deploy/e2e.sh                          # mock model
+$EDITOR deploy/provider.env                       # provider, model, endpoint, key
+KUBE_CONTEXT=kind-pi-v1 ./deploy/deploy.sh local  # real model
+KUBE_CONTEXT=kind-pi-v1 ./deploy/deploy.sh e2e    # mock model and the cluster checks
 ```
 
-`deploy/local.sh` builds the actor and gateway images, creates the atespace,
-the WorkerPool, the actor template, the provider Secret, the egress policy,
-the gateway's ate-api access policy, and the in-cluster gateway. It prints the port-forward command for the
-gateway's HTTP API. The gateway creates the conversation's actor on the first
-message. The e2e needs no key or network.
-
-A microVM pool needs a worker image that matches the installed Substrate. A
-dev install built from source may leave an older image under the local
-registry's `latest` tag; set `WORKER_IMAGE` to the release image, for example
-`localhost:5001/ateworker-microvm:v1.0.0`.
+`local` builds both images and creates the atespace, WorkerPool, actor
+template, provider Secret, egress policy, the gateway's ate-api access policy,
+and the gateway. `e2e` needs no key or network. A microVM pool needs a worker
+image that matches the installed Substrate; if the local registry's `latest`
+is older, set `WORKER_IMAGE=localhost:5001/ateworker-microvm:v1.0.0`.
 
 ### Provider settings
 
-A single model call needs four values. They live in
-`deploy/provider.env`, which is gitignored:
+`deploy/provider.env` is gitignored and holds four values:
 
 | Variable               | Meaning                                                       |
 | ---------------------- | ------------------------------------------------------------- |
@@ -90,19 +68,12 @@ A single model call needs four values. They live in
 | `PI_PROVIDER_BASE_URL` | OpenAI-compatible endpoint, e.g. `https://api.example.com/v1` |
 | `PI_PROVIDER_API_KEY`  | Key, written to a Kubernetes Secret and injected on egress    |
 
-The actor defaults `contextWindow` to 128000 and `maxTokens` to 16384. Set
-`PI_MODEL_CONTEXT_WINDOW` or `PI_MODEL_MAX_TOKENS` only when the model differs.
-`PI_TOOLS=bash` gives the agent a shell in `/workspace`; the default is no tools.
+`PI_MODEL_CONTEXT_WINDOW` (default 128000) and `PI_MODEL_MAX_TOKENS` (default 16384) are optional. `PI_TOOLS=bash` gives the agent a shell in `/workspace`;
+the default is no tools. The key never enters the actor: it sends a
+placeholder `Authorization: Bearer` header, which the EgressPolicy replaces
+with the Secret's value.
 
-The endpoint goes into the actor template. The key does not: the actor
-sends a placeholder header, which the EgressPolicy replaces with the value
-from the Secret. The actor speaks `openai-completions`, so that header is
-`Authorization: Bearer`.
-
-### Talk to it
-
-The deployed gateway answers on its Service. Forward the port and use the HTTP
-entry point:
+## Talk to it
 
 ```sh
 kubectl -n pi-gateway port-forward svc/pi-gateway 8788:8788 &
@@ -112,14 +83,11 @@ curl -s localhost:8788/messages \
 # {"conversation":"local/chat","text":"..."}
 ```
 
-`GET /metrics` returns counters for turns, resumed turns, suspends, suspend
-failures, and recreated actors, plus each conversation's lifecycle state.
+A failed turn answers 502 with the reason. `GET /metrics` returns counters for
+turns, resumed turns, suspends, suspend failures, and recreated actors, plus
+each conversation's lifecycle state.
 
-`deploy/local.sh` is the supported path. The gateway always reaches actors
-through atenet-router and needs the client certificate that only the
-in-cluster pod identity provides.
-
-## Configuration
+The gateway reads its configuration from the environment its Deployment sets:
 
 | Variable         | Default                      | Meaning                                     |
 | ---------------- | ---------------------------- | ------------------------------------------- |
@@ -128,17 +96,8 @@ in-cluster pod identity provides.
 | `EGRESS_POLICY`  | `/etc/pi/egress-policy.yaml` | Applied to each new actor                   |
 | `IDLE_SECONDS`   | `60`                         | Idle window before suspend; `0` disables it |
 
-The router and ate-api addresses and the client certificate are fixed by the
-Deployment: the gateway runs in the cluster and authenticates to both with its
-projected podidentity certificate. `PI_*` variables configure Pi itself and are read by
-the actor, not the gateway.
-
-## How it works
-
-Each conversation maps to one actor. The gateway relays a turn over a
-WebSocket and suspends the actor after the idle window; connecting is what
-wakes it. The state machines and protocol are in
-[docs/architecture.md](docs/architecture.md).
+The router and ate-api addresses are fixed, and the gateway authenticates to
+both with its projected pod certificate, so it only runs in the cluster.
 
 ## Development
 
@@ -147,5 +106,5 @@ npm install
 npm test
 ```
 
-The bridge tests run the pi-durable Harness in-process against a local mock
-model, so they need no `pi` binary. Node 22.19 or newer is required.
+The tests run the Harness in-process against a mock model, so they need no
+`pi` binary or network.

@@ -1,12 +1,3 @@
-# The gateway answers POST /messages and walks each conversation's actor
-# through its idle lifecycle. It authenticates with its projected pod
-# certificate twice: to atenet-router, which must list this ServiceAccount's
-# SPIFFE ID in --ingress-allowed-spiffe-ids, and to ate-api, where the
-# atespace's access policy grants that SPIFFE ID `editor`. ate-api's
-# NetworkPolicy admits only namespaces labeled ate.dev/api-access=true.
-#
-# GATEWAY_NAME names the Service and Deployment, so a second gateway can run
-# beside the first; GATEWAY_EGRESS_CONFIGMAP holds the per-actor policy.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -54,8 +45,6 @@ spec:
       containers:
         - name: gateway
           image: ${GATEWAY_IMAGE}
-          # The tag is reused across rebuilds; always pull so a rollout cannot
-          # keep running the previous binary from the node's image cache.
           imagePullPolicy: Always
           ports:
             - name: http

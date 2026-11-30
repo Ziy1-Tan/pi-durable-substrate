@@ -1,173 +1,68 @@
-# Always-on Pi agents on Agent Substrate
+# Architecture
 
-Combine always-on-agent's idle suspension policy with Substrate's suspendable
-actors to run a pi-durable Harness inside an actor: a Pi agent that stays reachable
-but only computes on demand.
+Personal agents are used in bursts: a few turns, then hours of silence.
+Substrate gives suspendable actors but has no notion of a conversation, does
+not detect idleness, and has no exec or attach. This project puts an
+always-on gateway in front of one actor per conversation and lets the gateway
+decide when each actor sleeps. The gateway is a plain Deployment, not an
+actor, and keeps nothing on disk: if it dies mid-turn the request fails and
+the caller retries, and the actor's session in `/workspace` carries the
+conversation forward.
 
-## Problem
+The traps found on a live cluster (egress rules, the trust bundle, the missing
+wakeup probe, ate-api access) are in [AGENTS.md](../AGENTS.md) and are not
+repeated here.
 
-Personal agents are used in bursts. You talk for a few turns, leave, and come
-back hours later. The agent is idle almost the whole time, but you want it to
-stay online. Neither a resident local process (holds resources, dies with the
-laptop, no isolation) nor Substrate's task-driven shape (synchronous HTTP
-`/submit`, no streaming, no connection, explicit suspend) nor pi-chat (a local
-micro-VM and tmux worker per channel, no suspension) covers that.
+## Waking and suspending
 
-Three platform constraints compound this: Substrate has no exec/attach, so a
-standard Pi or Claude TUI cannot reach a remote actor; the platform does not
-detect idleness; and suspension drops connections, so a restore must reconnect
-and re-align state.
+Connecting through atenet-router is what resumes a suspended actor; resume is
+never a call. So the WebSocket lives exactly one turn and nothing reconnects on
+its own, or a reconnect after a suspend would wake the actor and loop.
 
-## Design
+Substrate's suspend cancels in-flight work instead of draining it. The idle
+timer therefore starts only when the last in-flight turn settles, every turn
+settles exactly once even when it fails, and a prompt cancels the timer. A
+prompt that arrives during a suspend is left to the router's resume, and the
+late suspend result must not mark the conversation `SUSPENDED`.
 
-| Layer    | Role                                       | Source                                                                      |
-| -------- | ------------------------------------------ | --------------------------------------------------------------------------- |
-| Channel  | Where the human speaks                     | The HTTP adapter in `src/gateway/http.ts`                                   |
-| Gateway  | Turn relay and lifecycle decisions         | `src/gateway/`; the idle lifecycle follows always-on-agent's idle suspender |
-| Platform | Scheduling, routing, snapshots, sandboxing | Substrate                                                                   |
-| Runtime  | Agent loop and tool execution              | pi-durable Harness, in-process in the actor                                 |
+`SUSPENDED` in `/metrics` means the gateway asked for a suspend. ate-api's
+`RESUMING` and `CRASHED` are not tracked; a crashed actor surfaces as the
+router's 503 and is left to the operator.
 
-Presence and cognition are separate concerns. The resident gateway is an
-ordinary process, not an actor and not in a WorkerPool; it answers HTTP
-requests and maps a conversation id to an actor. The local deployment runs it
-as a Deployment in the cluster next to the workers. Each conversation has its
-own actor, which runs the Harness and holds `/workspace`, the session
-files, and the process state. A message is forwarded to the actor, which the
-router resumes if it was suspended; after the turn settles and an idle window
-with no work in flight, the gateway suspends it again.
+## Retries
 
-### State ownership
+Only a router 404 during `connect` is retried. It means the actor was deleted
+after the conversation opened, and the prompt has not left the gateway, so
+recreating the actor and sending again cannot run the turn twice. The
+recreated actor has no history. A failure after the prompt was sent is never
+retried, because the actor may already be running it.
 
-| State                                    | Where                | Why                                                          |
-| ---------------------------------------- | -------------------- | ------------------------------------------------------------ |
-| Provider secret                          | Kubernetes Secret    | Injected on egress; must never enter a snapshot              |
-| Turn in flight                           | Gateway memory       | The reply is the HTTP response; nothing outlives the request |
-| memory, skills, code, session files      | Actor's `/workspace` | Cognition layer; moves with the snapshot                     |
-| Process memory, the running turn         | Actor                | A MEMORY snapshot restores a warm process                    |
-| Placement, snapshot references, identity | Substrate            | Platform responsibility                                      |
+## Snapshots
 
-### Goals
+The template uses MEMORY fidelity so a resume restores a warm process. DATA
+fidelity is smaller and survives runtime changes but restores cold; the
+Harness reopens its JSONL log and adopts unfinished work either way, so the
+gateway never depends on snapshot memory. The template sets no
+`storageLocation`: v1.0.0 ignores it unless the PerTemplateSnapshotLocation
+preview gate is on, and stores snapshots under ate-api-server's
+`--snapshot-location`.
 
-1. An HTTP message resumes a suspended actor and returns its reply.
-2. After a turn and the idle window, the actor suspends and releases its worker.
-3. A message hours later continues the conversation with context and workspace
-   intact.
-4. Several conversations share a small WorkerPool; idle ones hold no worker.
-5. Model credentials never enter the sandbox; egress injects them.
-6. One command from the README gets to a working conversation.
+## Platform facts the code relies on
 
-## Components
-
-The gateway is a standalone process that does not run the agent. It accepts
-`POST /messages`, maps a conversation id to an actor, relays one turn over a
-WebSocket, and owns the idle lifecycle. Everything it asks of Substrate
-(create, suspend, apply egress) is a gRPC call to ate-api.
-
-The actor image is a WebSocket bridge in front of the Harness over JSONL
-storage in `/workspace/.pi-durable`, on a pinned Node base image, with
-`/workspace` declared as a durableDir for memory, skills, code, and session
-files.
-
-The Substrate core is not modified.
-
-## Core models
-
-### Interface contracts
-
-Gateway to actor: one WebSocket per turn. The gateway dials atenet-router
-with its pod certificate and selects the actor with the
-`ate-target-actor: <atespace>/<actor>` header. It sends `{id, prompt}`; the
-bridge answers on the same socket with `{id, text}`, or `{id, text: "",
-error}` when the turn failed, and the gateway closes the socket. The connection
-lives only as long as the turn, because connecting is what wakes the actor.
-
-Gateway to control plane: ate-api's `Control` service over gRPC at
-`api.ate-system.svc:443`, authenticated by the same pod certificate. ate-api
-sees the gateway as its SPIFFE ID, which the atespace's access policy makes an
-`editor`. Operations: CreateActor, CreateActorEgressPolicy, SuspendActor.
-Resume is not a call: the router wakes the actor when the next turn connects.
-
-Client to gateway: `POST /messages` with a conversation id and text. The
-gateway relays the prompt and the reply and never lets the caller touch an
-actor directly.
-
-### Turn handling
-
-A turn is one HTTP request. The gateway serializes turns within a
-conversation, connects to the actor (which the router resumes), sends one
-prompt, and returns the result's text in the response. Nothing is
-written to disk on the gateway side: if the gateway or the connection dies
-mid-turn, that request fails and the caller retries. The actor's session file
-is what carries the conversation forward, not a gateway queue.
-
-### Lifecycle state machine
-
-```text
-OPENING --ensure + egress--> IDLE      (a failed open is forgotten; the next message retries)
-IDLE --prompt--> ACTIVE --turn settled--> GRACE
-GRACE --prompt--> ACTIVE
-GRACE --timeout with nothing in flight--> SUSPENDING
-SUSPENDING --done--> SUSPENDED
-SUSPENDING --failed--> GRACE            (the idle window restarts)
-SUSPENDED/SUSPENDING --prompt--> ACTIVE (the router resumes the actor on connect)
-```
-
-`GET /metrics` reports each conversation's state, its in-flight count, and the
-last suspend error. These are the gateway's own states; `SUSPENDED` means the
-gateway asked for a suspend, and ate-api's `RESUMING` or `CRASHED` are not
-tracked here.
-
-- Only a settled turn permits entry to `GRACE`; an arriving prompt cancels the
-  timer immediately.
-- Suspension cancels in-flight work rather than draining it, so it must never
-  fire mid-turn. The gateway leaves `GRACE` on `turnStarted()` and calls
-  `turnSettled()` only after the turn is fully recorded.
-- Any failure after `turnStarted()` must still settle once, or the in-flight
-  count never returns to zero and the actor never suspends again.
-- A prompt during `SUSPENDING` is left to the router's resume; no second
-  suspend, and a late suspend result must not write `SUSPENDED` back.
-
-### Turn phases
-
-A turn is in `connect` until the WebSocket opens and in `turn` after the prompt
-is sent. A failure carries its phase and, when the router refused the
-upgrade, the router's status and reason (`router answered 404: actor
-pi-agents/pi-x not found`), which the HTTP entry point returns in its 502.
-
-Only one failure is retried. A 404 in `connect` means the actor was deleted
-after the conversation opened; the prompt never left the gateway, so the
-gateway recreates the actor, reapplies its egress policy, and sends the turn
-once more. The recreated actor starts with no history, and `actors_recreated`
-counts it. A failure in `turn` is never retried, because the actor may already
-be running the prompt. A crashed actor surfaces as the router's 503 and is left
-to the operator.
-
-Connecting wakes the actor, so the transport must not reconnect on its own: a
-reconnect after a suspend would wake the actor immediately and produce a
-suspend/wake loop. The next turn's `connect()` is the only wake action.
-
-### Conversation mapping
-
-One conversation maps to one actor, named deterministically from the
-conversation id: `pi-` + the sanitized id + a digest of the full id. The digest
-keeps ids that sanitize alike (`web/alpha`, `web-alpha`) on different actors.
-A missing actor is created from the golden template; templates are immutable,
-so a change needs a new name. Each conversation has its own actor.
-
-### Snapshot policy
-
-MEMORY (the default) captures process memory, rootfs changes, and durable data,
-so a restore yields a warm process. DATA plus session files is smaller and
-survives runtime changes, but restores cold. Either way the JSONL storage under
-`/workspace/.pi-durable` must stay readable, and the gateway never depends on
-memory captured in a snapshot. After a restore the bridge opens the Harness over
-that storage again; the Harness adopts any unfinished work from the log.
-
-### Error propagation
-
-A failure must be distinguishable from an empty reply, or the user sees
-silence. The Harness reports a failed model call as an unanswered submission;
-the bridge puts its reason in the result's `error`, and the HTTP entry point
-answers with a 502 and that reason. Gateway failures such as a failed connect
-or a dropped connection take the same path and settle the lifecycle on the way
-out.
+- An actor starts the container without the image's `WORKDIR`, so the image
+  uses absolute paths. Configuration is env only because an ActorTemplate
+  carries literal env values.
+- Templates are immutable; a change to the image or env needs a new template
+  name. In v1.0.0 the WorkerPool, not the template, selects the sandbox class,
+  so the template's `workerSelector` matches the pool's `sandboxClass` label.
+- An actor occupies its whole worker. The pool's two workers allow two active
+  conversations, and the e2e runs its conversations in sequence for that
+  reason. A worker's size caps the actor's.
+- The podCertificate bundle puts the key before the chain, which Node rejects
+  as `cert`, so the PEM blocks are split. The kubelet rotates the files, so
+  they are reread per connection and the gRPC channel is rebuilt every 10
+  minutes. `api.ate-system.svc` is headless, hence round-robin.
+- protobufjs drops unknown fields silently, so the egress manifest is checked
+  against the proto at startup instead of reaching ate-api as an empty value.
+- The model key never enters the actor: the template holds a placeholder and
+  the EgressPolicy's `replaceHeaders` swaps in the Secret's value.
